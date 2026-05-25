@@ -1,0 +1,23 @@
+sequenceDiagram
+    participant Operator as Web Dashboard
+    participant API as REST API
+    participant Lambda as Command Lambda
+    participant Broker as IoT Core
+    participant Robot as Robot
+    participant Stream as Kinesis
+    participant State as Redis
+    participant WS as WebSocket API
+    participant Client2 as Other Clients
+
+    Operator->>API: POST /robots/{id}/cmd (JWT)
+    API->>Lambda: Invoke
+    Lambda->>Lambda: Validate authorization
+    Lambda->>Broker: Publish robots/{id}/cmd
+    Broker->>Robot: Deliver command (MQTT)
+    Robot->>Robot: Process command, update state
+    Robot->>Broker: Publish robots/{id}/telemetry
+    Broker->>Stream: Route via rules
+    Stream->>State: Update current state
+    State->>WS: Push delta
+    WS->>Operator: WebSocket message
+    WS->>Client2: WebSocket message

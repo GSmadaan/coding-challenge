@@ -1,0 +1,192 @@
+graph TB
+    %% Field Layer
+    ROBOTS["🤖 Robot Fleet<br/>(1 to N devices)"]
+
+    %% Ingestion Layer
+    IOT["AWS IoT Core<br/>MQTT Broker (Multi-AZ)"]
+    RULES["IoT Rules Engine"]
+
+    %% Processing Layer
+    KINESIS["Kinesis Data Stream<br/>Multi-AZ Replicated"]
+
+    subgraph VPC["VPC - Multi-AZ Private Subnets"]
+        direction TB
+        subgraph AZ1["Availability Zone 1"]
+            LAMBDA["Lambda<br/>State Processor"]
+            REDIS_PRIMARY["Redis Primary"]
+            CMD_LAMBDA["Lambda<br/>Command Handler"]
+        end
+        subgraph AZ2["Availability Zone 2"]
+            FANOUT["Lambda<br/>Fanout Handler"]
+            REDIS_REPLICA["Redis Replica<br/>Auto-Failover"]
+            QUERY_LAMBDA["Lambda<br/>Query Handler"]
+        end
+        DLQ["SQS Dead Letter Queue<br/>Multi-AZ"]
+        DAX["DynamoDB DAX<br/>(Alt. to Redis — lower cost)"]
+    end
+
+    %% State Layer
+    DYNAMO["DynamoDB On-Demand<br/>Multi-AZ (3 replicas)"]
+    S3["S3<br/>Cross-AZ Durable Storage"]
+    GLACIER["S3 Glacier<br/>Archive > 90 days"]
+
+    %% Historical Query Layer
+    ATHENA["Amazon Athena<br/>SQL over S3"]
+    GLUE["Glue Data Catalog<br/>Schema Registry"]
+
+    %% Real-time Delivery
+    APIGW["API Gateway<br/>WebSocket"]
+
+    %% API Layer
+    WAF["AWS WAF<br/>Rate Limit, IP Block, SQL Injection"]
+    RESTAPI["API Gateway<br/>REST"]
+
+    %% Auth Layer
+    COGNITO["Cognito<br/>User Pool"]
+    IAM["IAM Roles"]
+    SM["Secrets Manager"]
+    KMS["AWS KMS<br/>Encryption Keys"]
+
+    %% Client Layer
+    WEB["Web Browser"]
+    MOBILE["Mobile App"]
+
+    %% Frontend Hosting
+    CF["CloudFront CDN<br/>HTTPS, Caching, SPA Routing"]
+    S3_WEB["S3 Bucket<br/>Static Assets (HTML/JS/CSS)"]
+
+    %% Monitoring Layer
+    CW["CloudWatch<br/>Metrics & Logs"]
+    SNS["SNS<br/>Alert Notifications"]
+    EB["EventBridge<br/>Alert Rules"]
+    ALERT_LAMBDA["Lambda<br/>Alert Processor<br/>(Enrich, Persist, Dedupe)"]
+
+    %% VPC Endpoints
+    VPCE_DDB["VPC Endpoint<br/>DynamoDB"]
+    VPCE_KIN["VPC Endpoint<br/>Kinesis"]
+
+    %% Robot to Cloud
+    ROBOTS -->|"MQTTS TLS 1.3"| IOT
+
+    %% Ingestion to Processing
+    IOT --> RULES
+    RULES -->|"Telemetry stream"| KINESIS
+    KINESIS -->|"Via VPC Endpoint"| VPCE_KIN
+    VPCE_KIN -->|"Trigger"| LAMBDA
+
+    %% Processing to State
+    LAMBDA -->|"Upsert state"| REDIS_PRIMARY
+    REDIS_PRIMARY -.->|"Replication"| REDIS_REPLICA
+    LAMBDA -->|"Via VPC Endpoint"| VPCE_DDB
+    VPCE_DDB -->|"Append history"| DYNAMO
+    DAX -.->|"Read-through cache"| DYNAMO
+    QUERY_LAMBDA -->|"Low-latency reads"| DAX
+    LAMBDA -->|"Notify"| FANOUT
+    LAMBDA -.->|"On failure"| DLQ
+
+    %% Archival flow
+    DYNAMO -.->|"TTL expired → DynamoDB Streams → Lambda → S3"| S3
+    S3 -.->|"Lifecycle policy > 90d"| GLACIER
+
+    %% Real-time to Clients
+    FANOUT --> APIGW
+    APIGW -->|"Live updates"| WEB
+    APIGW -->|"Live updates"| MOBILE
+
+    %% Frontend serving
+    WEB -->|"Load dashboard"| CF
+    CF -->|"Origin fetch"| S3_WEB
+
+    %% Commands
+    WEB -->|"HTTPS + JWT"| WAF
+    MOBILE -->|"HTTPS + JWT"| WAF
+    WAF -->|"Allowed requests"| RESTAPI
+    WAF -->|"Protect"| APIGW
+    RESTAPI --> CMD_LAMBDA
+    CMD_LAMBDA -->|"Publish cmd"| IOT
+    IOT -->|"Deliver cmd"| ROBOTS
+
+    %% Queries
+    RESTAPI --> QUERY_LAMBDA
+    QUERY_LAMBDA -->|"Recent history"| REDIS_REPLICA
+    QUERY_LAMBDA -->|"Hot data (7d)"| VPCE_DDB
+    QUERY_LAMBDA -->|"Cold data query"| ATHENA
+    ATHENA -->|"Scan"| S3
+    ATHENA -->|"Schema lookup"| GLUE
+    GLUE -.->|"Catalog"| S3
+
+    %% Auth connections
+    COGNITO -.->|"JWT"| APIGW
+    COGNITO -.->|"JWT"| RESTAPI
+    IAM -.->|"X.509"| IOT
+    SM -.->|"Certs"| IOT
+
+    %% KMS encryption at rest
+    KMS -.->|"Encrypt at rest"| DYNAMO
+    KMS -.->|"Encrypt at rest"| KINESIS
+    KMS -.->|"Encrypt at rest"| REDIS_PRIMARY
+    KMS -.->|"Encrypt at rest"| S3
+    KMS -.->|"Encrypt secrets"| SM
+
+    %% Initial load
+    WEB -->|"GET /robots"| WAF
+    MOBILE -->|"GET /robots"| WAF
+
+    %% Monitoring connections
+    LAMBDA -.->|"Metrics & logs"| CW
+    FANOUT -.->|"Metrics & logs"| CW
+    CMD_LAMBDA -.->|"Metrics & logs"| CW
+    KINESIS -.->|"Iterator age"| CW
+    APIGW -.->|"Connection count & errors"| CW
+    REDIS_PRIMARY -.->|"Memory & evictions"| CW
+    DAX -.->|"Cache hits/misses"| CW
+    DLQ -.->|"Message count alarm"| CW
+    ATHENA -.->|"Query duration & data scanned"| CW
+    IOT -.->|"Throttle & auth failures"| CW
+    COGNITO -.->|"Unauthorized attempts"| CW
+
+    %% EventBridge rules
+    %% EventBridge rules
+    IOT -->|"Lifecycle & telemetry events"| EB
+    EB -->|"Robot offline > 30s"| ALERT_LAMBDA
+    EB -->|"Battery < 10%"| ALERT_LAMBDA
+    EB -->|"Fleet error rate > 20%"| ALERT_LAMBDA
+    EB -->|"Cert expiry < 30d"| ALERT_LAMBDA
+    ALERT_LAMBDA -->|"Persist alert"| DYNAMO
+    ALERT_LAMBDA -->|"Notify"| SNS
+
+    %% CloudWatch alarms
+    CW -->|"Lambda error rate > 1%"| SNS
+    CW -->|"Kinesis lag > threshold"| SNS
+    CW -->|"WS connection spike/drop"| SNS
+    CW -->|"IoT throttle approaching limit"| SNS
+    CW -->|"Athena scan limit exceeded"| SNS
+
+    %% Styling
+    style ROBOTS fill:#4ade80,stroke:#16a34a,color:#000
+    style IOT fill:#f97316,stroke:#ea580c,color:#fff
+    style DLQ fill:#f43f5e,stroke:#e11d48,color:#fff
+    style DYNAMO fill:#3b82f6,stroke:#2563eb,color:#fff
+    style APIGW fill:#a855f7,stroke:#9333ea,color:#fff
+    style WEB fill:#06b6d4,stroke:#0891b2,color:#000
+    style MOBILE fill:#06b6d4,stroke:#0891b2,color:#000
+    style CF fill:#f97316,stroke:#ea580c,color:#fff
+    style S3_WEB fill:#16a34a,stroke:#15803d,color:#fff
+    style COGNITO fill:#eab308,stroke:#ca8a04,color:#000
+    style KMS fill:#ec4899,stroke:#db2777,color:#fff
+    style CW fill:#7c3aed,stroke:#6d28d9,color:#fff
+    style SNS fill:#dc2626,stroke:#b91c1c,color:#fff
+    style EB fill:#f59e0b,stroke:#d97706,color:#000
+    style VPC fill:#1e293b,stroke:#475569,color:#fff
+    style AZ1 fill:#1e3a5f,stroke:#3b82f6,color:#fff
+    style AZ2 fill:#1e3a5f,stroke:#3b82f6,color:#fff
+    style REDIS_PRIMARY fill:#ef4444,stroke:#dc2626,color:#fff
+    style REDIS_REPLICA fill:#f87171,stroke:#ef4444,color:#fff
+    style VPCE_DDB fill:#334155,stroke:#64748b,color:#fff
+    style VPCE_KIN fill:#334155,stroke:#64748b,color:#fff
+    style S3 fill:#16a34a,stroke:#15803d,color:#fff
+    style ATHENA fill:#2563eb,stroke:#1d4ed8,color:#fff
+    style GLUE fill:#7c3aed,stroke:#6d28d9,color:#fff
+    style WAF fill:#f43f5e,stroke:#e11d48,color:#fff
+    style DAX fill:#3b82f6,stroke:#2563eb,color:#fff
+    style GLACIER fill:#0ea5e9,stroke:#0284c7,color:#fff
